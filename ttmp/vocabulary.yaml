@@ -5,6 +5,14 @@ topics:
       description: Backend services
     - slug: websocket
       description: WebSocket lifecycle & events
+    - slug: duplicate-detection
+      description: Finding duplicate files by content/size
+    - slug: performance
+      description: Performance benchmarking and tuning
+    - slug: go
+      description: Go language and toolchain
+    - slug: benchmarking
+      description: Benchmark sweeps and measurement
 docTypes:
     - slug: design-doc
       description: Structured rationale and architecture notes

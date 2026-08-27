@@ -1,0 +1,11 @@
+# build artifacts
+/bin/
+/.benchdata/
+*.test
+*.out
+
+# corpus (large, regenerable via cmd/gencorpus)
+/corpus/
+
+# raw benchmark outputs kept in ttmp/ ticket; ignore stray local copies
+/bench.csv
