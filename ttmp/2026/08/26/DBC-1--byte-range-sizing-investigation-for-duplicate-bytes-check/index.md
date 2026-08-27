@@ -10,13 +10,34 @@ Topics:
 DocType: index
 Intent: long-term
 Owners: []
-RelatedFiles: []
+RelatedFiles:
+    - Path: repo://cmd/benchrange/main.go
+      Note: sweep harness with -evict cold-cache
+    - Path: repo://cmd/dupfind/main.go
+      Note: CLI entrypoint
+    - Path: repo://cmd/gencorpus/main.go
+      Note: reproducible three-population corpus generator
+    - Path: repo://pkg/dupfind/dupfind.go
+      Note: 'library: pipeline, key construction, Run/Stats, EvictPages'
+    - Path: repo://pkg/dupfind/dupfind_test.go
+      Note: tests pinning the false positive, key injectivity, path validation
+    - Path: repo://pkg/dupfind/evict_linux.go
+      Note: fadvise-based page eviction for cold benchmarking
+    - Path: repo://ttmp/2026/08/26/DBC-1--byte-range-sizing-investigation-for-duplicate-bytes-check/scripts/plot.py
+      Note: matplotlib plotting script for the five plots
 ExternalSources: []
 Summary: ""
 LastUpdated: 2026-08-26T19:47:12.877185469-04:00
 WhatFor: ""
 WhenToUse: ""
 ---
+
+
+
+
+
+
+
 
 # Byte-range sizing investigation for duplicate-bytes-check
 

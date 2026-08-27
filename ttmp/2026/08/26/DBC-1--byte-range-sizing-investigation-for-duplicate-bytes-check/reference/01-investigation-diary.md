@@ -1,41 +1,177 @@
 ---
-Title: Investigation diary
+Title: 'Investigation diary'
 Ticket: DBC-1
 Status: active
 Topics:
     - duplicate-detection
     - performance
-    - go
     - benchmarking
 DocType: reference
 Intent: long-term
 Owners: []
-RelatedFiles: []
+RelatedFiles:
+    - Path: repo://pkg/dupfind/dupfind.go
+      Note: library: pipeline stages, Run/Stats, key construction
+    - Path: repo://pkg/dupfind/dupfind_test.go
+      Note: tests for the false positive and key injectivity
+    - Path: repo://cmd/benchrange/main.go
+      Note: sweep harness producing the CSV
+    - Path: repo://cmd/gencorpus/main.go
+      Note: reproducible corpus generator
+    - Path: repo://ttmp/2026/08/26/DBC-1--byte-range-sizing-investigation-for-duplicate-bytes-check/design-doc/01-byte-range-sizing-analysis-design-and-intern-implementation-guide.md
+      Note: the intern implementation guide
+    - Path: repo://ttmp/2026/08/26/DBC-1--byte-range-sizing-investigation-for-duplicate-bytes-check/reference/02-benchmark-results-and-plots.md
+      Note: the numbers and plots
 ExternalSources: []
-Summary: ""
-LastUpdated: 2026-08-26T19:47:25.541113008-04:00
-WhatFor: ""
-WhenToUse: ""
+Summary: >
+  Chronological investigation of the byteRange sizing question: build, test,
+  benchmark, plot, document.
+LastUpdated: 2026-08-26T20:05:00.000000000-04:00
+WhatFor: "Resume point for anyone continuing DBC-1"
+WhenToUse: "Read before resuming work on this ticket"
 ---
 
-# Investigation diary
+# Diary
 
 ## Goal
 
-<!-- What is the purpose of this reference document? -->
+Investigate whether `byteRange = 10` in `findDuplicateByBytes` is optimal or
+whether larger chunks improve performance/correctness, and produce an
+intern-grade guide + project report in a docmgr ticket, committed at intervals,
+uploaded to reMarkable.
 
-## Context
+## Step 1: Build the pipeline, tests, benchmark harness, plots, and docs
 
-<!-- Provide background context needed to use this reference -->
+This step produced the entire reproducible investigation in one focused pass:
+the Go library and CLIs, the unit tests that pin down the key phenomena, the
+synthetic corpus generator, the `byteRange` sweep harness, five plots, and the
+ticket docs. The work was committed once at the end of this step.
 
-## Quick Reference
+### Prompt Context
 
-<!-- Provide copy/paste-ready content, API contracts, or quick-look tables -->
+**User prompt (verbatim):** "I have this and want to see how much sense 10 makes, or if bigger chunks are more performant or lead to different resuls: [the findDuplicateByBytes snippet]. Create a new docmgr ticket. Create a detailed analysis / design / implementation guide that is for a new intern, explaining all the parts of the system needed to understand what it is, with prose paragraphs and bullet point sand pseudocode and diagrams and api references and file references. It should be very clear and technical. Store in the ticket and the nupload to remarkable. commit at appropriate intervals and keep a detailed diary as you work (using the diary format from the skill). Make a full investigation, give me nice graphs and plots and a project report."
 
-## Usage Examples
+**Assistant interpretation:** Reconstruct the full duplicate-detection system around the pasted function, measure the effect of `byteRange` with a real sweep, and write an intern-grade docmgr ticket with plots + a project report, then upload to reMarkable.
 
-<!-- Show how to use this reference in practice -->
+**Inferred user intent:** A decision on what `byteRange` should be, backed by evidence (numbers + graphs), documented well enough that a new engineer can understand and extend it.
 
-## Related
+**Commit (code):** c4f63a43b27d6a95d73f25fdfa059fe6c1472193 — "Build duplicate-bytes-check pipeline, tests, benchmark harness, and plots"
 
-<!-- Link to related documents or resources -->
+### What I did
+
+- Created docmgr ticket `DBC-1`, added topics to vocabulary.
+- Wrote `pkg/dupfind/dupfind.go`: `Walk`, `GroupBySize`, the verbatim
+  `FindDuplicateByBytesOriginal` (with `byteRangeOriginal = 10` and the
+  `Sprintf("%d%s", ...)` key), a corrected parameterized
+  `FindDuplicateByBytes` (with `Sprintf("%d:%x", ...)`), `FullHash`,
+  `ConfirmDuplicates`, `Run` + `Stats`, and `EvictPages`.
+- Wrote `pkg/dupfind/dupfind_test.go` with six tests pinning down the
+  header-collision false positive, the larger-N fix, original-vs-parametrized
+  agreement, key-injectivity, and path validation.
+- Wrote three CLIs: `cmd/dupfind` (run), `cmd/gencorpus` (reproducible corpus),
+  `cmd/benchrange` (sweep + CSV, with `-evict` for cold-cache).
+- Generated a 9120-file / 55 MB corpus and ran hot + cold + header-tracking
+  sweeps, writing CSVs into the ticket's `scripts/`.
+- Wrote `scripts/plot.py` (matplotlib) producing five PNGs in `reference/`.
+- Wrote the design doc and the results-and-plots doc.
+- Committed everything in one focused commit.
+
+### Why
+
+The user's question is empirical ("how much sense does 10 make"), so the answer
+must be measured, not asserted. Reconstructing the whole system (not just the
+one function) makes the `byteRange` trade-off visible: it is the knob between a
+cheap Stage 2 and an expensive Stage 3.
+
+### What worked
+
+- The pipeline runs end-to-end and Stage 3 guarantees correctness at every
+  `byteRange`, so the sweep is a pure performance study.
+- The false-positive cliff at `byteRange = 65` (header=64) is sharp and
+  reproducible; the header-tracking experiment confirms it moves to
+  `header_size + 1`.
+- Cold-cache runs via `fadvise(DONTNEED)` needed no root and revealed the
+  plateau is the same shape, just higher.
+- All six tests pass; `go vet` clean.
+
+### What didn't work
+
+- `syscall.PosixFadvise` / `syscall.FADV_DONTNEED` are not exported by the
+  stdlib on Go 1.25.5. Fixed by calling `SYS_FADVISE64` directly with the
+  literal advice constant `4`. (First attempts used
+  `syscall.Syscall6` with `POSIX_FADV_DONTNEED`, which does not exist.)
+- An unused variable (`decA`) tripped `go vet`; removed it.
+- `plot.py` initially resolved CSV paths relative to the `scripts/` dir and
+  doubled the `scripts/` segment; fixed the path construction.
+
+### What I learned
+
+- The original `Sprintf("%d%s", size, firstBytes)` key is injective *only*
+  because `getFirstBytes` reads `min(size, N)` bytes — so the byte-tail length
+  is tied to the size. An exhaustive check for sizes 1..5000 found no
+  collision, confirming it is a latent smell, not an active bug.
+- The optimum is a *band* (80–256 on this corpus), not a point, because once
+  false positives are zero the marginal Stage 2 cost grows linearly while Stage
+  3 is already minimal.
+- `byteRange=10` is not just sub-optimal on speed; it actively creates ~1.33 MB
+  of wasted confirm reads on this corpus.
+
+### What was tricky to build
+
+- **Cold-cache without root.** The standard `echo 3 > drop_caches` needs sudo.
+  I used `posix_fadvise(FADV_DONTNEED)` per file, which drops the pages without
+  privileges, but it is best-effort and the harness re-evicts before each timed
+  iteration. The cold numbers are approximate (the OS may re-fault), but the
+  shape matches the hot run.
+- **Attributing bytes read.** `Run` does exactly one full-hash pass over
+  candidate files and derives every metric from it, including false positives
+  and wasted bytes, so the measured cost reflects a real run and there is no
+  double counting.
+- **Measuring the cliff cleanly.** The first sweep used coarse ranges and
+  almost hid the cliff at 65; adding 48/64/65/80/96 made it obvious.
+
+### What warrants a second pair of eyes
+
+- `Run` calls `os.Stat` inside the candidate loop for the bytes-read
+  accounting. It is correct but adds one syscall per candidate file; for a
+  large corpus this could be folded into the `Walk` metadata.
+- `ConfirmDuplicates` (the public helper) and the confirm pass inside `Run`
+  duplicate logic. `Run` keeps its own loop to collect stats in one pass; the
+  public helper is kept for callers that only want confirmed groups. Decide
+  whether to keep both.
+- The cold-cache numbers are best-effort. For publication-grade numbers, run
+  on a setup with `drop_caches` (root) and report p50/p95, not just the mean.
+
+### What should be done in the future
+
+- Auto-tune `byteRange` by sampling the longest common prefix among same-size
+  groups, instead of a fixed default.
+- Add a streaming `HashWithLimit` so Stage 3 can early-out on the first
+  differing block (no need to hash entire non-duplicates).
+- Add concurrency to Stage 2 and Stage 3 (currently fully serial).
+- Publish p50/p95 wall times with a proper cold-cache setup.
+
+### Code review instructions
+
+- Start at `pkg/dupfind/dupfind.go`: read `Run` (the orchestrator) then
+  `FindDuplicateByBytes` (the corrected Stage 2) and `FindDuplicateByBytesOriginal`
+  (the reproduction). `Stats` is the contract between the library and the
+  benchmark.
+- Tests: run `go test ./... -count=1 -v`. The two key tests are
+  `TestHeaderCollisionFalsePositiveAtSmallByteRange` (shows the false positive)
+  and `TestLargerByteRangeEliminatesFalsePositive` (shows the fix).
+- Reproduce the sweep:
+  `./bin/gencorpus -root .benchdata/corpus -seed 1 …` then
+  `./bin/benchrange -root .benchdata/corpus -ranges … -iters 10 -out bench.csv`
+  then `python3 …/scripts/plot.py`.
+
+### Technical details
+
+- Corpus ground truth: 200 confirmed groups / 800 confirmed files, invariant
+  across `byteRange`.
+- Hot optimum band: 80–256 bytes (~80–87 ms). Cold plateau: same band
+  (~526–540 ms).
+- False-positive cliff: `header_size + 1` (16→32, 64→65/96, 256→384,
+  1024→1536).
+- `byteRange=10` wastes ~1.33 MB of confirm reads vs the optimum (4.608 MB →
+  3.276 MB) on this corpus.
