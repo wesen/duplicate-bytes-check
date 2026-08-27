@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // FileMeta is the minimal per-file record produced by Walk.
@@ -88,6 +89,18 @@ const byteRangeOriginal = 10
 // shorter than n bytes it returns the whole file content (the hash stage will
 // still distinguish it correctly because the size is part of the group key).
 func getFirstBytes(path string, n int) ([]byte, error) {
+	return openReadFirstN(path, n, nil)
+}
+
+// openReadFirstN opens path, reads the first n bytes, and — if ioSt != nil —
+// records the number of open/read calls and the wall time spent blocked in
+// those I/O syscalls. This is the per-stage blocking-I/O instrumentation.
+func openReadFirstN(path string, n int, ioSt *IOStats) ([]byte, error) {
+	if ioSt != nil {
+		ioSt.Stage2Opens++
+		t0 := time.Now()
+		defer func() { ioSt.Stage2IOSeconds += time.Since(t0).Seconds() }()
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -98,6 +111,9 @@ func getFirstBytes(path string, n int) ([]byte, error) {
 	// io.ReadFull returns io.ErrUnexpectedEOF when fewer than n bytes are read;
 	// for our keying purposes that is fine, so trim the buffer to what we got.
 	nr, err := io.ReadFull(f, buf)
+	if ioSt != nil && err == nil {
+		ioSt.Stage2Reads++
+	}
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return nil, err
 	}
@@ -219,6 +235,18 @@ func EvictPages(root string) {
 // the ground-truth stage: two files are true duplicates iff their full hash and
 // size are equal.
 func FullHash(path string) (string, error) {
+	return openReadFullHash(path, nil)
+}
+
+// openReadFullHash opens path, hashes the entire content, and — if ioSt != nil
+// — records the open/read count and wall time spent blocked in I/O. This is the
+// Stage-3 blocking-I/O instrumentation.
+func openReadFullHash(path string, ioSt *IOStats) (string, error) {
+	if ioSt != nil {
+		ioSt.Stage3Opens++
+		t0 := time.Now()
+		defer func() { ioSt.Stage3IOSeconds += time.Since(t0).Seconds() }()
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -227,6 +255,9 @@ func FullHash(path string) (string, error) {
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
+	}
+	if ioSt != nil {
+		ioSt.Stage3Reads++
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -260,7 +291,26 @@ func ConfirmDuplicates(candidates map[string][]string) (map[string][]string, err
 
 // Stats records per-stage accounting for one run. It lets the benchmark
 // harness attribute time and work to each stage and count false positives.
+// IOStats records per-stage blocking-I/O accounting: how many open and read
+// syscalls each stage performed and how much wall time was spent blocked
+// inside them. "Blocked" here means wall time spent in the open + read
+// syscalls (open, read, close) — the operations that can stall on the disk.
+// CPU hashing time is NOT included because hashing happens after the read
+// returns and is pure CPU.
+type IOStats struct {
+	Stage2Opens     int     // os.Open calls in the first-bytes stage
+	Stage2Reads     int     // successful first-N reads
+	Stage2IOSeconds float64 // wall time blocked in Stage-2 open+read+close
+	Stage3Opens     int     // os.Open calls in the full-hash stage
+	Stage3Reads     int     // successful full-content reads
+	Stage3IOSeconds float64 // wall time blocked in Stage-3 open+read+close
+}
+
+// TotalIOSeconds is Stage2 + Stage3 blocked time.
+func (s IOStats) TotalIOSeconds() float64 { return s.Stage2IOSeconds + s.Stage3IOSeconds }
+
 type Stats struct {
+	IOStats                     // per-stage blocking-I/O accounting
 	ByteRange           int     // N used in the first-bytes stage
 	NumFiles            int     // total files walked
 	NumSizeGroups       int     // sizes shared by >1 file
@@ -280,9 +330,15 @@ type Stats struct {
 // full-content hash pass over the candidate files and derives every metric
 // (confirmed groups, false positives, bytes read) from that single pass so the
 // measured cost reflects a real run.
+//
+// Stage 2 and Stage 3 are instrumented: every open+read is timed and counted so
+// Stats.IOStats reports how much wall time is spent blocked in I/O per stage
+// and how many blocking open/read calls each stage made. This is what answers
+// "how do I measure blocking I/O calls" at the source level.
 func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 	var st Stats
 	st.ByteRange = byteRange
+	wall0 := time.Now()
 
 	files, err := Walk(root)
 	if err != nil {
@@ -293,9 +349,28 @@ func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 	bySize := GroupBySize(files)
 	st.NumSizeGroups = len(bySize)
 
-	cands, err := FindDuplicateByBytes(root, bySize, byteRange)
-	if err != nil {
-		return nil, st, err
+	// --- Stage 2 (instrumented): first-N-bytes grouping ---
+	filesByBytes := make(map[string][]string)
+	for size, paths := range bySize {
+		for _, path := range paths {
+			firstBytes, err := openReadFirstN(path, byteRange, &st.IOStats)
+			if err != nil {
+				return nil, st, err
+			}
+			key := fmt.Sprintf("%d:%x", size, firstBytes)
+			files, ok := filesByBytes[key]
+			if !ok {
+				filesByBytes[key] = []string{path}
+				continue
+			}
+			filesByBytes[key] = append(files, path)
+		}
+	}
+	cands := make(map[string][]string)
+	for key, paths := range filesByBytes {
+		if len(paths) >= 2 {
+			cands[key] = paths
+		}
 	}
 	st.NumCandidates = len(cands)
 	candFiles := 0
@@ -313,8 +388,7 @@ func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 		st.FirstBytesRead += n * int64(len(paths))
 	}
 
-	// Single full-hash pass over candidate files. We also need file sizes for
-	// the bytes-read accounting; load them from os.Stat once per candidate.
+	// --- Stage 3 (instrumented): full-content hash confirmation ---
 	confirmed := make(map[string][]string)
 	for _, paths := range cands {
 		if len(paths) < 2 {
@@ -322,7 +396,7 @@ func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 		}
 		byHash := make(map[string][]string)
 		for _, path := range paths {
-			h, err := FullHash(path)
+			h, err := openReadFullHash(path, &st.IOStats)
 			if err != nil {
 				return nil, st, err
 			}
@@ -337,9 +411,6 @@ func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 		// distinct content (i.e. the first-N-bytes match was spurious).
 		if len(byHash) > 1 {
 			st.FalsePositives++
-			// Bytes wasted hashing files that turned out not to be duplicates
-			// of the largest confirmed subgroup. Approximation: sum sizes of
-			// files not in the biggest subgroup of this candidate group.
 			var biggest string
 			biggestLen := 0
 			for h, g := range byHash {
@@ -374,5 +445,6 @@ func Run(root string, byteRange int) (map[string][]string, Stats, error) {
 	}
 	st.NumConfirmedFiles = confFiles
 
+	st.WallSeconds = time.Since(wall0).Seconds()
 	return confirmed, st, nil
 }

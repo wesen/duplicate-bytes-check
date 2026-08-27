@@ -63,6 +63,8 @@ func main() {
 		"files", "size_groups", "candidate_groups", "candidate_files",
 		"confirmed_groups", "confirmed_files", "false_positives",
 		"wasted_full_hash_bytes", "iterations",
+		"stage2_opens", "stage2_reads", "stage2_io_ms",
+		"stage3_opens", "stage3_reads", "stage3_io_ms", "total_io_ms",
 	}
 	if err := w.Write(header); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -105,13 +107,23 @@ func main() {
 			strconv.Itoa(st.FalsePositives),
 			strconv.FormatInt(st.WastedFullHashBytes, 10),
 			strconv.Itoa(*iters),
+			strconv.Itoa(st.Stage2Opens),
+			strconv.Itoa(st.Stage2Reads),
+			fmt.Sprintf("%.3f", st.Stage2IOSeconds*1000),
+			strconv.Itoa(st.Stage3Opens),
+			strconv.Itoa(st.Stage3Reads),
+			fmt.Sprintf("%.3f", st.Stage3IOSeconds*1000),
+			fmt.Sprintf("%.3f", st.TotalIOSeconds()*1000),
 		}
 		if err := w.Write(row); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stderr, "byte_range=%-6d wall=%.2fms candGroups=%d candFiles=%d falsePos=%d firstBytes=%d bytesRead=%d\n",
-			br, avg, st.NumCandidates, st.NumCandidateFiles, st.FalsePositives, st.FirstBytesRead, st.BytesRead)
+		fmt.Fprintf(os.Stderr, "byte_range=%-6d wall=%.2fms candGroups=%d candFiles=%d falsePos=%d firstBytes=%d bytesRead=%d | IO stage2=%.2fms(%do/%dr) stage3=%.2fms(%do/%dr) totalIO=%.2fms\n",
+			br, avg, st.NumCandidates, st.NumCandidateFiles, st.FalsePositives, st.FirstBytesRead, st.BytesRead,
+			st.Stage2IOSeconds*1000, st.Stage2Opens, st.Stage2Reads,
+			st.Stage3IOSeconds*1000, st.Stage3Opens, st.Stage3Reads,
+			st.TotalIOSeconds()*1000)
 	}
 }
 

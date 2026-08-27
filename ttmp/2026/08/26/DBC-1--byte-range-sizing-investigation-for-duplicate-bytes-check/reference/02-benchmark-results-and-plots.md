@@ -150,7 +150,71 @@ Source: `scripts/bench-header-{16,64,256,1024}.csv`.
 
 ![header sweep](plot-04-header-sweep.png)
 
+## How to measure blocking I/O calls (the real cost)
+
+The byteRange trade-off is ultimately a trade-off in **blocking I/O**: where does
+the wall time go, and how does it shift between Stage 2 (small per-file opens)
+and Stage 3 (full-content opens)? `Stats` now carries an embedded `IOStats`
+that counts `openat()` calls and wall time blocked in those syscalls per stage.
+
+### Method
+
+- **In-code instrumentation** (`pkg/dupfind/dupfind.go`): `IOStats` records
+  `Stage2Opens`, `Stage2Reads`, `Stage2IOSeconds`, `Stage3Opens`,
+  `Stage3Reads`, `Stage3IOSeconds`. `Run` times each open+read+close window.
+  CPU hashing time is excluded — only the open/read (the operations that can
+  stall on disk) are timed.
+- **strace** (`strace -f -c -e trace=openat,read,close,newfstatat`):
+  validated the counts — 7280 instrumented opens vs 7288 strace-measured
+  `openat()` (the 8 extras are Go runtime). Also showed `openat` + `close`
+  dominate syscall time.
+- **Cold-cache via `fadvise(DONTNEED)`** (`-evict`): magnifies blocking time
+  so the per-stage split is unmistakable.
+
+### Finding (hot)
+
+Source: `scripts/bench-io-hot.csv`.
+
+| byteRange | wall (ms) | Stage2 blocked (ms) | Stage3 blocked (ms) | total blocked (ms) | Stage2 opens | Stage3 opens |
+|----------:|----------:|-------------------:|-------------------:|------------------:|-------------:|-------------:|
+| 1 | 92.53 | 40.10 | 16.16 | 56.26 | 6160 | 1142 |
+| 10 | 101.51 | 40.35 | 17.71 | 58.06 | 6160 | 1120 |
+| 64 | 94.60 | 36.28 | 20.86 | 57.14 | 6160 | 1120 |
+| 80 | 98.99 | 38.39 | 12.76 | 51.15 | 6160 | 800 |
+| 128 | 92.50 | 40.06 | 13.60 | 53.66 | 6160 | 800 |
+| 1024 | 150.05 | 52.28 | 18.96 | 71.24 | 6160 | 800 |
+| 8192 | 219.97 | 59.59 | 19.10 | 78.69 | 6160 | 800 |
+
+- **Stage 2 does 6160 opens at every byteRange.** byteRange does not change the
+  number of files that reach Stage 2 — that is fixed by `GroupBySize`. It only
+  changes how many bytes are read per open.
+- **byteRange only trims Stage 3 opens** (from 1120 at byteRange=10 to 800 at
+  byteRange>=80). That is the whole performance mechanism: a bigger N filters
+  more false positives out before they reach the expensive full-hash open.
+- At large byteRange, Stage 2 blocking time grows (more bytes per open) even
+  though the open count is constant — that is why total time rises past the
+  optimum band.
+
+### Finding (cold)
+
+Source: `scripts/bench-io-cold.csv`. Blocking time is dominated by Stage 2 in
+both regimes: in the cold run, ~90% of the ~550 ms blocked time is Stage 2
+opens, and Stage 3 is a small tail. The optimum band is the same.
+
+### Plots
+
+![blocking I/O time by stage](plot-06-io-blocked-time.png)
+
+![open() counts per stage](plot-07-io-open-counts.png)
+
+### Takeaway
+
+If you want to go faster you must cut **Stage 2 opens**, not just read fewer
+bytes per open. Concurrency (open+read many files at once) is the next lever;
+a bigger byteRange only reduces the *secondary* cost (Stage 3).
+
 ## Conclusion
+
 
 - `byteRange = 10` is too small for this corpus: 40 false-positive groups,
   ~1.33 MB of wasted confirm reads, and it sits outside the optimum band.

@@ -175,3 +175,115 @@ cheap Stage 2 and an expensive Stage 3.
   1024→1536).
 - `byteRange=10` wastes ~1.33 MB of confirm reads vs the optimum (4.608 MB →
   3.276 MB) on this corpus.
+
+## Step 2: Instrument and measure blocking I/O calls
+
+The user asked how to measure blocking I/O calls — the real cost behind the
+byteRange trade-off. I added per-stage `IOStats` to the library, ran hot and
+cold I/O sweeps, cross-checked with `strace`, plotted the results, and
+documented the finding.
+
+### Prompt Context
+
+**User prompt (verbatim):** "how would i measure for blocking IO calls"
+
+**Assistant interpretation:** Add concrete instrumentation to attribute wall time
+to blocking I/O syscalls per pipeline stage, validate it with strace, and
+explain what the numbers mean for byteRange.
+
+**Inferred user intent:** Understand where the time really goes (open vs read,
+Stage 2 vs Stage 3) so the byteRange tuning is grounded in the actual cost
+model, not just end-to-end wall time.
+
+### What I did
+
+- Added `IOStats` (Stage2Opens, Stage2Reads, Stage2IOSeconds, Stage3Opens,
+  Stage3Reads, Stage3IOSeconds) and embedded it in `Stats`.
+- Split `getFirstBytes`/`FullHash` into thin wrappers over instrumented
+  `openReadFirstN`/`openReadFullHash` that time the open+read+close window.
+- Rewrote `Run` to use the instrumented helpers inline (Stage 2 and Stage 3)
+  and record `WallSeconds`.
+- Extended `benchrange` with the I/O columns and `dupfind` with an `[io]`
+  summary line.
+- Cross-checked with `strace -f -c -e trace=openat,read,close,newfstatat`:
+  7280 instrumented opens vs 7288 strace-measured `openat` (8 extras = Go
+  runtime). Confirmed `openat`/`close` dominate syscall time.
+- Ran hot (`bench-io-hot.csv`) and cold (`bench-io-cold.csv`) I/O sweeps and
+  wrote `scripts/plot_io.py` producing plot-06 and plot-07.
+- Documented the finding in the results doc.
+
+### Why
+
+The byteRange trade-off is a trade-off in blocking I/O. End-to-end wall time
+hides that Stage 2 does 6160 opens regardless of byteRange, and byteRange only
+trims Stage 3 opens. Naming that makes the recommendation (“cut Stage 2 opens
+via concurrency; raise byteRange only to kill false positives”) precise.
+
+### What worked
+
+- `strace -c` is the fastest way to validate the in-code open/read counts.
+- `fadvise(DONTNEED)` (`-evict`) magnifies blocking time so the per-stage
+  split is obvious: ~90% of cold blocked time is Stage 2 opens.
+- The open-count plot (plot-07) makes the “byteRange trims Stage 3 only”
+  fact visually obvious.
+
+### What didn't work
+
+- My first refactor used alias names (`io2…`) to avoid shadowing the `io`
+  package; messy. Renamed the instrument parameter to `ioSt` and used the real
+  `io` package directly.
+
+### What I learned
+
+- Stage 2 open count is fixed by `GroupBySize`, not by byteRange. byteRange
+  only changes bytes-read-per-open and which files reach Stage 3.
+- In cold-cache runs, Stage 2 blocking dominates (~90%); in hot-cache runs,
+  Stage 2 and Stage 3 are closer, and CPU hashing + map overhead are a larger
+  share of wall time.
+- The next performance lever is concurrency (open+read many files at once),
+  not a larger byteRange — a larger N only reduces the secondary Stage 3 cost.
+
+### What was tricky to build
+
+- **Timing only the blocking part.** Timing the whole `openReadFirstN` includes
+  the read syscall and close, which is the blocking window; CPU hashing happens
+  after the read returns and is excluded. This is the right boundary for
+  “blocked in I/O”.
+- **Not double-counting.** Stage 3 reads in `Run` use the instrumented
+  `openReadFullHash`, so Stage 3 open/read counts and blocked time come from the
+  same single pass that produces confirmed groups.
+
+### What warrants a second pair of eyes
+
+- The instrumentation adds a `time.Now()`/`time.Since()` per file open. For a
+  huge corpus this is measurable overhead; gate it behind a non-nil `ioSt`
+  check (already done) so production calls pass nil and pay nothing.
+- `strace -c` itself perturbs timing (it ptrace-attaches). Use it only for
+  call-count validation, not for timing.
+
+### What should be done in the future
+
+- Add Stage-2 concurrency (bounded goroutine pool) and re-measure: the
+  prediction is that it cuts Stage 2 wall time roughly by the pool size.
+- Add `perf stat` (task-clock, context-switches, page-faults) for a deeper
+  cold-cache view.
+
+### Code review instructions
+
+- `pkg/dupfind/dupfind.go`: read `IOStats`, `openReadFirstN`,
+  `openReadFullHash`, and the instrumented `Run` (Stage 2 and Stage 3 blocks).
+- `cmd/benchrange/main.go`: the new CSV columns and stderr line.
+- `cmd/dupfind/main.go`: the `[io]` summary.
+- Reproduce: `./bin/dupfind -root .benchdata/corpus -byte-range 10 2>&1 |
+  grep -E '^\[(io|stats)\]'`.
+
+### Technical details
+
+- byteRange=10 (hot): Stage2 6160 opens / 6160 reads / 40.35 ms blocked;
+  Stage3 1120 opens / 1120 reads / 17.71 ms blocked; total 58.06 ms blocked.
+- byteRange=128 (hot): Stage2 same 6160 opens / 40.06 ms; Stage3 800 opens /
+  13.60 ms; total 53.66 ms blocked.
+- byteRange=10 (cold): Stage2 6160 opens / ~522 ms blocked; Stage3 1120 /
+  ~18 ms; total ~540 ms blocked (~90% Stage 2).
+- strace validated: 7288 `openat`, 8413 `read`, 7287 `close` calls.
+

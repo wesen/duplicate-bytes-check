@@ -25,12 +25,15 @@ RelatedFiles:
       Note: fadvise-based page eviction for cold benchmarking
     - Path: repo://ttmp/2026/08/26/DBC-1--byte-range-sizing-investigation-for-duplicate-bytes-check/scripts/plot.py
       Note: matplotlib plotting script for the five plots
+    - Path: repo://ttmp/2026/08/26/DBC-1--byte-range-sizing-investigation-for-duplicate-bytes-check/scripts/plot_io.py
+      Note: I/O plotting script (plot-06, plot-07)
 ExternalSources: []
 Summary: ""
 LastUpdated: 2026-08-26T19:47:12.877185469-04:00
 WhatFor: ""
 WhenToUse: ""
 ---
+
 
 
 

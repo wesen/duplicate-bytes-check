@@ -49,4 +49,8 @@ func main() {
 		st.NumFiles, st.NumSizeGroups, st.NumCandidates, st.NumCandidateFiles,
 		st.NumConfirmedGroups, st.NumConfirmedFiles, st.FalsePositives,
 		st.FirstBytesRead, st.BytesRead)
+	fmt.Fprintf(os.Stderr, "[io]    stage2: %d opens / %d reads, %.3f ms blocked | stage3: %d opens / %d reads, %.3f ms blocked | total blocked: %.3f ms (wall %.3f ms)\n",
+		st.Stage2Opens, st.Stage2Reads, st.Stage2IOSeconds*1000,
+		st.Stage3Opens, st.Stage3Reads, st.Stage3IOSeconds*1000,
+		st.TotalIOSeconds()*1000, st.WallSeconds*1000)
 }
