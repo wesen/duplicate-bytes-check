@@ -9,5 +9,5 @@
 - [x] Generate synthetic corpus and run sweep, capture data <!-- t:br2x -->
 - [x] Plot results (time, false positives, bytes read, collisions) with gnuplot <!-- t:xo85 -->
 - [x] Write intern-grade analysis/design/implementation guide in ticket <!-- t:omvs -->
-- [ ] Keep diary, commit at intervals, run docmgr doctor <!-- t:31tk -->
-- [ ] Upload bundle to reMarkable <!-- t:1rrk -->
+- [x] Keep diary, commit at intervals, run docmgr doctor <!-- t:31tk -->
+- [x] Upload bundle to reMarkable <!-- t:1rrk -->
